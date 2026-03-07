@@ -1,0 +1,511 @@
+---
+title: "Diffusion models"
+description: ""
+author: "Alex"
+date: "2026-03-06"
+lang: fr
+categories:
+  - generative-models
+  - deep-learning
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    highlight-style: github
+    code-fold: true
+draft: false
+---
+
+# Introduction
+
+Les modèles de diffusion (*diffusion models*) sont aujourd'hui au cœur des méthodes les plus performantes en génération d'images. Dans ce post, je vais décortiquer le papier fondateur de Ho et al. (2020), **DDPM — Denoising Diffusion Probabilistic Models**, en essayant d'aller au-delà du survol habituel pour comprendre *pourquoi* chaque étape est là.
+
+
+L'idée principale est étonnamment simple à énoncer :
+
+1. On **détruit** progressivement une image en y ajoutant du bruit gaussien, étape par étape (*processus forward*).
+2. On **apprend à inverser** ce processus avec un réseau de neurones (*processus reverse*).
+3. Une fois entraîné, on peut partir d'un bruit aléatoire et générer une image réaliste.
+
+Mais comme souvent, le diable est dans les détails mathématiques. Allons-y étape par étape.
+
+---
+
+# L'idée de base : détruire pour mieux reconstruire
+
+## Processus forward : ajouter du bruit progressivement
+
+L'idée du processus forward est de **détruire l'information** contenue dans une image de manière progressive sur $T$ pas de temps. À chaque étape $t$, on ajoute un petit peu de bruit gaussien à l'image précédente.
+
+$$
+q(\mathbf{x}_t \mid \mathbf{x}_{t-1}) = \mathcal{N}\!\left(\mathbf{x}_t;\, \sqrt{1 - \beta_t}\, \mathbf{x}_{t-1},\; \beta_t \mathbf{I}\right)
+$$
+
+Où $\beta_t \in (0, 1)$ est la **variance du bruit** ajouté à l'étape $t$. Après un grand nombre de pas, l'image se retrouve complètement noyée dans le bruit — elle ressemble à un échantillon d'une distribution normale standard $\mathcal{N}(\mathbf{0}, \mathbf{I})$.
+
+> 🖼️ *[ILLUSTRATION : montrer une image qui se dégrade progressivement vers du bruit pur — similaire aux frames de la vidéo]*
+
+## Processus reverse : apprendre à débruiter
+
+Le modèle apprend ensuite l'opération inverse : étant donné une image bruitée à l'instant $t$, retirer un peu de bruit pour obtenir l'image à l'instant $t-1$.
+
+$$
+p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t) = \mathcal{N}\!\left(\mathbf{x}_{t-1};\, \boldsymbol{\mu}_\theta(\mathbf{x}_t, t),\; \boldsymbol{\Sigma}_\theta(\mathbf{x}_t, t)\right)
+$$
+
+Une fois ce modèle entraîné, on peut **générer** une nouvelle image en partant d'un bruit aléatoire $\mathbf{x}_T \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$ et en itérant le débruitage jusqu'à obtenir $\mathbf{x}_0$.
+
+---
+
+# Pourquoi appelle-t-on ça "diffusion" ?
+
+## Comparaison avec les VAE
+
+À première vue, le processus forward ressemble beaucoup à ce qu'on fait dans un **Variational Autoencoder (VAE)** : on encode une image vers un espace latent gaussien. La différence majeure est qu'ici on ne fait pas ça en *un seul coup*, mais à travers une séquence de $T$ transformations progressives.
+
+Mais alors, pourquoi ne pas simplement appeler ça un VAE hiérarchique ?
+
+## Le lien avec la physique
+
+La réponse vient de la physique. Un **processus de diffusion** (au sens mathématique/physique) est un processus stochastique de Markov continu qui permet de passer d'une distribution complexe à une distribution simple par application répétée d'un *noyau de transition* (*transition kernel*).
+
+Formellement, un processus de diffusion continu peut s'écrire comme une équation différentielle stochastique (SDE) :
+
+$$
+d\mathbf{x} = f(\mathbf{x}, t)\, dt + g(t)\, d\mathbf{W}_t
+$$
+
+Où :
+- $f(\mathbf{x}, t)$ est le terme **déterministe** (drift),
+- $g(t)\, d\mathbf{W}_t$ est le terme **stochastique** (diffusion, bruit Brownien).
+
+Si on applique le **trick de reparamétrisation** à notre transition forward et qu'on réécrit la différence $\mathbf{x}_t - \mathbf{x}_{t-1}$, on retrouve exactement cette structure : une combinaison d'un terme déterministe et d'un terme stochastique.
+
+> 🖼️ *[ILLUSTRATION : schéma montrant la structure déterministe + stochastique de la transition]*
+
+Le terme "diffusion" est donc justifié : on modélise le processus de corruption de l'image en s'inspirant directement des processus de diffusion en physique (comme la diffusion d'encre dans de l'eau). Et la propriété de Markov est respectée : $\mathbf{x}_t$ ne dépend que de $\mathbf{x}_{t-1}$, pas de l'historique entier.
+
+---
+
+# La fonction de transition dans DDPM
+
+## Pourquoi cette forme précise ?
+
+Intéressons-nous de plus près à la transition forward :
+
+$$
+\mathbf{x}_t = \sqrt{1 - \beta_t}\, \mathbf{x}_{t-1} + \sqrt{\beta_t}\, \boldsymbol{\epsilon}, \quad \boldsymbol{\epsilon} \sim \mathcal{N}(\mathbf{0}, \mathbf{I})
+$$
+
+On peut réécrire avec $\alpha_t = 1 - \beta_t$ :
+
+$$
+\mathbf{x}_t = \sqrt{\alpha_t}\, \mathbf{x}_{t-1} + \sqrt{1 - \alpha_t}\, \boldsymbol{\epsilon}
+$$
+
+Pourquoi cette relation entre les deux coefficients ? Jouons avec les paramètres pour comprendre intuitivement.
+
+- Si $\alpha_t > 1$ : la variance **explose** au fil du temps, on ne converge jamais vers une gaussienne. ❌
+- Si $\beta_t$ est trop grand : on fait des changements trop brusques dans la distribution, ce qui ne ressemble plus à une diffusion lente et progressive. ❌
+- La bonne configuration : $\alpha_t$ légèrement inférieur à 1, et $\beta_t$ très petit. ✅
+
+> 🖼️ *[ILLUSTRATION : histogrammes montrant l'évolution de la distribution sous différentes valeurs d'alpha et beta — comme dans la vidéo]*
+
+La relation $\alpha_t + \beta_t = 1$ (coefficients au carré) n'est pas arbitraire : elle garantit que les **variances se somment à 1** après $T$ étapes, comme on va le montrer ci-dessous.
+
+---
+
+# Distribution en fin de processus forward
+
+## Démonstration par récurrence
+
+Partons de la formulation à un pas et déroulons la récurrence pour exprimer $\mathbf{x}_t$ directement en fonction de $\mathbf{x}_0$.
+
+**Étape 1 :** On écrit $\mathbf{x}_t$ en fonction de $\mathbf{x}_{t-1}$ :
+
+$$
+\mathbf{x}_t = \sqrt{\alpha_t}\, \mathbf{x}_{t-1} + \sqrt{1 - \alpha_t}\, \boldsymbol{\epsilon}_{t-1}
+$$
+
+**Étape 2 :** On substitue $\mathbf{x}_{t-1}$ par son expression en $\mathbf{x}_{t-2}$ :
+
+$$
+\mathbf{x}_t = \sqrt{\alpha_t \alpha_{t-1}}\, \mathbf{x}_{t-2} + \sqrt{\alpha_t(1 - \alpha_{t-1})}\, \boldsymbol{\epsilon}_{t-2} + \sqrt{1 - \alpha_t}\, \boldsymbol{\epsilon}_{t-1}
+$$
+
+Les deux derniers termes sont deux gaussiennes **indépendantes** de moyenne nulle et de variances respectives $\alpha_t(1 - \alpha_{t-1})$ et $(1 - \alpha_t)$. On peut les fusionner en une seule gaussienne de variance :
+
+$$
+\alpha_t(1 - \alpha_{t-1}) + (1 - \alpha_t) = 1 - \alpha_t \alpha_{t-1}
+$$
+
+**En itérant jusqu'à $\mathbf{x}_0$ :** On définit le produit cumulé $\bar{\alpha}_t = \prod_{i=1}^{t} \alpha_i$ et on obtient :
+
+$$
+\boxed{q(\mathbf{x}_t \mid \mathbf{x}_0) = \mathcal{N}\!\left(\mathbf{x}_t;\, \sqrt{\bar{\alpha}_t}\, \mathbf{x}_0,\; (1 - \bar{\alpha}_t)\, \mathbf{I}\right)}
+$$
+
+C'est un résultat **fondamental** : on peut échantillonner l'image bruitée à **n'importe quel pas $t$ en un seul calcul**, sans dérouler toute la chaîne.
+
+## Convergence vers la gaussienne standard
+
+Pour un $T$ suffisamment grand, $\bar{\alpha}_T = \prod_{i=1}^{T} \alpha_i \to 0$ (car tous les $\alpha_i < 1$), donc :
+
+$$
+q(\mathbf{x}_T \mid \mathbf{x}_0) \approx \mathcal{N}(\mathbf{0}, \mathbf{I})
+$$
+
+La somme des variances des bruits individuels converge vers 1 — c'est exactement ce que la relation $\alpha_t = 1 - \beta_t$ garantit.
+
+> 🖼️ *[ILLUSTRATION : courbe montrant $\bar{\alpha}_t$ décroissant vers 0 et $(1-\bar{\alpha}_t)$ montant vers 1 sur les T pas]*
+
+---
+
+# Le noise schedule : pourquoi varier $\beta_t$ ?
+
+En pratique, les auteurs n'utilisent pas un $\beta_t$ fixe mais un **schedule linéaire** qui fait croître $\beta_t$ de $\beta_1 = 10^{-4}$ jusqu'à $\beta_T = 0.02$.
+
+L'intuition derrière ce choix :
+
+- **Au début du processus forward** (faible $t$) : l'image contient encore beaucoup de structure. On veut ajouter peu de bruit pour préserver de l'information.
+- **À la fin du processus reverse** (retour vers $\mathbf{x}_0$) : on est très proche de l'image finale, donc le modèle doit faire des corrections **fines et précises** — un $\beta_t$ faible correspond à une petite variance, ce qui est cohérent.
+
+> 🖼️ *[ILLUSTRATION : graphe de la variance de la distribution en fonction des pas — courbe avec noise schedule fixe vs. schedule linéaire, comme dans la vidéo]*
+
+On observe que le schedule linéaire donne une transition **beaucoup plus uniforme** dans la réduction de variance au fil du temps, comparée à un bruit fixe qui "brutalise" la distribution dès les premières étapes.
+
+---
+
+# Bilan : ce qu'on a fait dans le processus forward
+
+Pour résumer, le processus forward du DDPM c'est :
+
+1. Une **chaîne de Markov** de longueur $T$ qui ajoute progressivement du bruit gaussien.
+2. Une **fonction de transition** $q(\mathbf{x}_t \mid \mathbf{x}_{t-1})$ dont la forme est inspirée des processus de diffusion en physique.
+3. Une **propriété remarquable** : on peut aller directement de $\mathbf{x}_0$ à $\mathbf{x}_t$ en un seul calcul grâce au produit cumulé $\bar{\alpha}_t$.
+4. Un **noise schedule** qui assure une dégradation progressive et régulière de l'image.
+
+$$
+\mathbf{x}_t = \sqrt{\bar{\alpha}_t}\, \mathbf{x}_0 + \sqrt{1 - \bar{\alpha}_t}\, \boldsymbol{\epsilon}, \quad \boldsymbol{\epsilon} \sim \mathcal{N}(\mathbf{0}, \mathbf{I})
+$$
+
+> 💡 *On a l'impression d'avoir juste "ajouté du bruit" d'une façon compliquée. Et c'est vrai ! Mais le fait de modéliser ce processus comme une chaîne de Markov gaussienne va nous permettre, dans le prochain post, de dériver élégamment l'objectif d'entraînement du réseau de neurones.*
+
+---
+
+*La suite dans le prochain post : le processus reverse, la borne variationnelle (ELBO), et pourquoi on entraîne finalement le modèle à **prédire le bruit** plutôt que l'image.*
+
+
+---
+(suite du fichier précédent — coller à la suite)
+---
+
+# Le processus reverse : apprendre à débruiter
+
+## Pourquoi le reverse est aussi un processus de diffusion
+
+On vient de montrer que le processus forward est une chaîne de Markov gaussienne. Une propriété remarquable, issue de la théorie des processus stochastiques, stipule que **sous certaines conditions — notamment lorsque les pas de bruit $\beta_t$ sont suffisamment petits — le processus inverse est lui aussi un processus de diffusion avec des transitions gaussiennes**. [web:18]
+
+Autrement dit, $q(\mathbf{x}_{t-1} \mid \mathbf{x}_t)$ a la même forme fonctionnelle que $q(\mathbf{x}_t \mid \mathbf{x}_{t-1})$ : c'est encore une gaussienne. Le processus reverse est donc lui aussi une chaîne de Markov avec des transitions gaussiennes. [web:21]
+
+Le problème : on ne peut pas calculer $q(\mathbf{x}_{t-1} \mid \mathbf{x}_t)$ directement, car cela nécessiterait de connaître la distribution de l'ensemble des données. On va donc l'**approximer** par une distribution paramétrique $p_\theta$ apprise par un réseau de neurones :
+
+$$
+p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t) = \mathcal{N}\!\left(\mathbf{x}_{t-1};\, \boldsymbol{\mu}_\theta(\mathbf{x}_t, t),\; \boldsymbol{\Sigma}_\theta(\mathbf{x}_t, t)\right)
+$$
+
+Le processus reverse complet, de $\mathbf{x}_T$ jusqu'à $\mathbf{x}_0$, s'écrit alors :
+
+$$
+p_\theta(\mathbf{x}_{0:T}) = p(\mathbf{x}_T) \prod_{t=1}^{T} p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t)
+$$
+
+où $p(\mathbf{x}_T) = \mathcal{N}(\mathbf{0}, \mathbf{I})$ est le point de départ : un bruit gaussien pur.
+
+> 🖼️ *[ILLUSTRATION : schéma de la chaîne complète forward + reverse, montrant les deux directions]*
+
+---
+
+# La borne variationnelle inférieure (ELBO)
+
+## Le parallèle avec les VAE
+
+On veut entraîner le modèle $p_\theta$ de façon à ce que les images générées ressemblent le plus possible aux vraies images d'entraînement. Pour cela, on cherche à **maximiser la log-vraisemblance** des données observées :
+
+$$
+\max_\theta \; \log p_\theta(\mathbf{x}_0)
+$$
+
+Comme dans les VAE, cette quantité est **intraitable** directement car elle nécessite d'intégrer sur tous les chemins possibles $\mathbf{x}_{1:T}$. On applique donc la même astuce : on cherche une **borne inférieure** (ELBO) qu'on maximise à la place. [web:23]
+
+## Dérivation de l'ELBO
+
+On part de la log-vraisemblance marginale et on introduit la distribution forward $q$ en multipliant et divisant par elle à l'intérieur de l'espérance :
+
+$$
+\log p_\theta(\mathbf{x}_0) = \log \int p_\theta(\mathbf{x}_{0:T})\, d\mathbf{x}_{1:T}
+$$
+
+On multiplie et divise par $q(\mathbf{x}_{1:T} \mid \mathbf{x}_0)$ :
+
+$$
+= \log \int \frac{p_\theta(\mathbf{x}_{0:T})}{q(\mathbf{x}_{1:T} \mid \mathbf{x}_0)} \cdot q(\mathbf{x}_{1:T} \mid \mathbf{x}_0)\, d\mathbf{x}_{1:T}
+$$
+
+Ce qui est exactement :
+
+$$
+= \log \mathbb{E}_{q(\mathbf{x}_{1:T} \mid \mathbf{x}_0)} \!\left[ \frac{p_\theta(\mathbf{x}_{0:T})}{q(\mathbf{x}_{1:T} \mid \mathbf{x}_0)} \right]
+$$
+
+Comme $\log$ est une fonction concave, l'**inégalité de Jensen** donne : $\log \mathbb{E}[X] \geq \mathbb{E}[\log X]$. On obtient donc la borne inférieure :
+
+$$
+\log p_\theta(\mathbf{x}_0) \geq \mathbb{E}_{q} \!\left[ \log \frac{p_\theta(\mathbf{x}_{0:T})}{q(\mathbf{x}_{1:T} \mid \mathbf{x}_0)} \right] =: \mathcal{L}_{\text{ELBO}}
+$$
+
+On maximise cette borne à la place de la log-vraisemblance directe. [web:25]
+
+## Exploitation de la structure de Markov
+
+On n'a pas encore utilisé le fait que les deux processus — forward et reverse — sont des chaînes de Markov. Utilisons-le maintenant pour **factoriser** les distributions jointes.
+
+Le reverse étant une chaîne de Markov :
+
+$$
+p_\theta(\mathbf{x}_{0:T}) = p(\mathbf{x}_T) \prod_{t=1}^{T} p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t)
+$$
+
+Le forward étant aussi une chaîne de Markov conditionnée sur $\mathbf{x}_0$ :
+
+$$
+q(\mathbf{x}_{1:T} \mid \mathbf{x}_0) = \prod_{t=1}^{T} q(\mathbf{x}_t \mid \mathbf{x}_{t-1})
+$$
+
+On substitue dans l'ELBO et on prend le log du ratio :
+
+$$
+\mathcal{L}_{\text{ELBO}} = \mathbb{E}_{q} \!\left[ \log p(\mathbf{x}_T) + \sum_{t=1}^{T} \log \frac{p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t)}{q(\mathbf{x}_t \mid \mathbf{x}_{t-1})} \right]
+$$
+
+## Simplification par le théorème de Bayes
+
+On veut réécrire le dénominateur $q(\mathbf{x}_t \mid \mathbf{x}_{t-1})$ en faisant apparaître $q(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{x}_0)$, car c'est cette quantité — le denoising conditionné sur l'image originale — que l'on sait calculer analytiquement.
+
+Par le théorème de Bayes :
+
+$$
+q(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{x}_0) = \frac{q(\mathbf{x}_t \mid \mathbf{x}_{t-1}, \mathbf{x}_0)\; q(\mathbf{x}_{t-1} \mid \mathbf{x}_0)}{q(\mathbf{x}_t \mid \mathbf{x}_0)}
+$$
+
+Puisque le forward est Markov, $q(\mathbf{x}_t \mid \mathbf{x}_{t-1}, \mathbf{x}_0) = q(\mathbf{x}_t \mid \mathbf{x}_{t-1})$. On peut donc réécrire :
+
+$$
+q(\mathbf{x}_t \mid \mathbf{x}_{t-1}) = \frac{q(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{x}_0)\; q(\mathbf{x}_t \mid \mathbf{x}_0)}{q(\mathbf{x}_{t-1} \mid \mathbf{x}_0)}
+$$
+
+On substitue ceci dans la somme de l'ELBO. Après simplification (les termes $q(\mathbf{x}_t \mid \mathbf{x}_0)$ se télescopent avec $q(\mathbf{x}_{t-1} \mid \mathbf{x}_0)$, la plupart des termes s'annulent), il reste trois groupes de termes : [web:21]
+
+$$
+\mathcal{L}_{\text{ELBO}} = \underbrace{-D_{\text{KL}}\!\left(q(\mathbf{x}_T \mid \mathbf{x}_0) \,\|\, p(\mathbf{x}_T)\right)}_{L_T} + \underbrace{\mathbb{E}_q\!\left[\log p_\theta(\mathbf{x}_0 \mid \mathbf{x}_1)\right]}_{L_0} - \underbrace{\sum_{t=2}^{T} D_{\text{KL}}\!\left(q(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{x}_0) \,\|\, p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t)\right)}_{L_{1:T-1}}
+$$
+
+Chaque terme a une interprétation claire :
+
+- **$L_T$** : KL entre la distribution finale du forward $q(\mathbf{x}_T \mid \mathbf{x}_0)$ et le prior $p(\mathbf{x}_T) = \mathcal{N}(\mathbf{0}, \mathbf{I})$. On a montré que le forward converge vers une gaussienne standard, donc ce terme est proche de zéro et **n'a pas de paramètres apprenables** — on l'ignore.
+- **$L_0$** : terme de reconstruction de $\mathbf{x}_0$ à partir de $\mathbf{x}_1$, analogue au terme de reconstruction dans le VAE.
+- **$L_{1:T-1}$** : somme de divergences KL entre la **vraie distribution de denoising conditionnée sur $\mathbf{x}_0$** et notre **approximation apprise** $p_\theta$. C'est le cœur de l'entraînement.
+
+> 🖼️ *[ILLUSTRATION : schéma décomposant visuellement les trois termes de l'ELBO sur la chaîne]*
+
+---
+
+# La distribution de denoising ground truth $q(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{x}_0)$
+
+## Pourquoi conditionner sur $\mathbf{x}_0$ rend les choses traitables
+
+À première vue, les termes $L_{1:T-1}$ font intervenir $q(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{x}_0)$, qui semble difficile à calculer. Mais en réalité, **le conditionnement sur $\mathbf{x}_0$ rend cette distribution parfaitement calculable** : si on connaît l'image propre originale, on peut déduire comment débruiter un niveau.
+
+Reprenons le théorème de Bayes :
+
+$$
+q(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{x}_0) \propto q(\mathbf{x}_t \mid \mathbf{x}_{t-1})\; q(\mathbf{x}_{t-1} \mid \mathbf{x}_0)
+$$
+
+Chacun de ces termes est une gaussienne qu'on connaît :
+
+- $q(\mathbf{x}_t \mid \mathbf{x}_{t-1}) = \mathcal{N}(\mathbf{x}_t;\; \sqrt{\alpha_t}\, \mathbf{x}_{t-1},\; (1-\alpha_t)\mathbf{I})$
+- $q(\mathbf{x}_{t-1} \mid \mathbf{x}_0) = \mathcal{N}(\mathbf{x}_{t-1};\; \sqrt{\bar{\alpha}_{t-1}}\, \mathbf{x}_0,\; (1-\bar{\alpha}_{t-1})\mathbf{I})$
+- $q(\mathbf{x}_t \mid \mathbf{x}_0) = \mathcal{N}(\mathbf{x}_t;\; \sqrt{\bar{\alpha}_t}\, \mathbf{x}_0,\; (1-\bar{\alpha}_t)\mathbf{I})$
+
+## Calcul complet de la moyenne et variance
+
+On écrit les gaussiennes sous forme exponentielle et on regroupe les termes en $\mathbf{x}_{t-1}$. L'objectif est d'obtenir un **carré parfait** en $\mathbf{x}_{t-1}$ pour lire la moyenne et la variance de la gaussienne résultante.
+
+On développe le produit des deux premières gaussiennes. En regroupant les puissances de $\mathbf{x}_{t-1}$ :
+
+**Coefficient devant $\mathbf{x}_{t-1}^2$** :
+
+$$
+\frac{1}{2}\left(\frac{\alpha_t}{1-\alpha_t} + \frac{1}{1-\bar{\alpha}_{t-1}}\right) = \frac{1}{2} \cdot \frac{1 - \bar{\alpha}_t}{(1-\alpha_t)(1-\bar{\alpha}_{t-1})}
+$$
+
+On en déduit la **variance** :
+
+$$
+\tilde{\beta}_t = \frac{(1-\alpha_t)(1-\bar{\alpha}_{t-1})}{1 - \bar{\alpha}_t} = \frac{1-\bar{\alpha}_{t-1}}{1-\bar{\alpha}_t} \cdot (1 - \alpha_t)
+$$
+
+**Coefficient devant $\mathbf{x}_{t-1}$** (terme linéaire), en extrayant la partie qui dépend de $\mathbf{x}_t$ et $\mathbf{x}_0$ :
+
+$$
+\frac{\sqrt{\alpha_t}}{1-\alpha_t}\,\mathbf{x}_t + \frac{\sqrt{\bar{\alpha}_{t-1}}}{1-\bar{\alpha}_{t-1}}\,\mathbf{x}_0
+$$
+
+En complétant le carré, la **moyenne** de la distribution posteror s'écrit :
+
+$$
+\boxed{\tilde{\boldsymbol{\mu}}_t(\mathbf{x}_t, \mathbf{x}_0) = \frac{\sqrt{\alpha_t}(1-\bar{\alpha}_{t-1})}{1-\bar{\alpha}_t}\,\mathbf{x}_t + \frac{\sqrt{\bar{\alpha}_{t-1}}(1-\alpha_t)}{1-\bar{\alpha}_t}\,\mathbf{x}_0}
+$$
+
+Donc :
+
+$$
+q(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{x}_0) = \mathcal{N}\!\left(\mathbf{x}_{t-1};\; \tilde{\boldsymbol{\mu}}_t(\mathbf{x}_t, \mathbf{x}_0),\; \tilde{\beta}_t\, \mathbf{I}\right)
+$$
+
+## Interprétation géométrique
+
+La moyenne $\tilde{\boldsymbol{\mu}}_t$ est une **moyenne pondérée** entre $\mathbf{x}_t$ (l'image bruitée actuelle) et $\mathbf{x}_0$ (l'image propre originale). Les poids dépendent du temps $t$ :
+
+- **À grand $t$** (début du reverse, beaucoup de bruit) : le poids de $\mathbf{x}_0$ est très faible — la moyenne est presque entièrement dictée par $\mathbf{x}_t$.
+- **À petit $t$** (fin du reverse, image presque propre) : le poids de $\mathbf{x}_0$ augmente — la moyenne s'approche de l'image cible.
+
+C'est cohérent avec l'intuition : en début de débruitage, le modèle ne peut pas encore "voir" l'image finale; en fin de débruitage, il doit effectuer une correction précise vers $\mathbf{x}_0$.
+
+> 🖼️ *[ILLUSTRATION : graphe des poids de $\mathbf{x}_0$ et $\mathbf{x}_t$ dans la moyenne en fonction de $t$ — courbe comme dans la vidéo, en linéaire puis en log]*
+
+---
+
+# Objectif d'entraînement
+
+## Formulation via la prédiction de $\mathbf{x}_0$
+
+Les termes $L_{1:T-1}$ de l'ELBO sont des divergences KL entre deux gaussiennes. Lorsque les deux ont la **même variance** (ce que les auteurs choisissent de fixer), la KL entre deux gaussiennes de variance $\tilde{\beta}_t$ se réduit à :
+
+$$
+D_{\text{KL}}\!\left(\mathcal{N}(\tilde{\boldsymbol{\mu}}_t,\, \tilde{\beta}_t) \;\|\; \mathcal{N}(\boldsymbol{\mu}_\theta,\, \tilde{\beta}_t)\right) = \frac{1}{2\tilde{\beta}_t} \left\| \tilde{\boldsymbol{\mu}}_t - \boldsymbol{\mu}_\theta(\mathbf{x}_t, t) \right\|^2
+$$
+
+L'objectif se réduit donc à **minimiser la différence entre la vraie moyenne $\tilde{\boldsymbol{\mu}}_t$ et la moyenne prédite par le réseau** $\boldsymbol{\mu}_\theta(\mathbf{x}_t, t)$.
+
+On paramètre $\boldsymbol{\mu}_\theta$ dans la même forme que $\tilde{\boldsymbol{\mu}}_t$ mais en remplaçant $\mathbf{x}_0$ par une prédiction $\hat{\mathbf{x}}_0 = \mathbf{x}_\theta(\mathbf{x}_t, t)$ :
+
+$$
+\boldsymbol{\mu}_\theta(\mathbf{x}_t, t) = \frac{\sqrt{\alpha_t}(1-\bar{\alpha}_{t-1})}{1-\bar{\alpha}_t}\,\mathbf{x}_t + \frac{\sqrt{\bar{\alpha}_{t-1}}(1-\alpha_t)}{1-\bar{\alpha}_t}\,\mathbf{x}_\theta(\mathbf{x}_t, t)
+$$
+
+La perte se simplifie en :
+
+$$
+L_t \propto \left\| \mathbf{x}_0 - \mathbf{x}_\theta(\mathbf{x}_t, t) \right\|^2
+$$
+
+Le modèle doit prédire l'image propre originale $\mathbf{x}_0$ à partir de l'image bruitée $\mathbf{x}_t$.
+
+## Reparamétrisation vers la prédiction du bruit
+
+C'est la formulation que les auteurs **préfèrent utiliser en pratique**, et elle s'obtient directement à partir de la précédente. On se souvient que :
+
+$$
+\mathbf{x}_t = \sqrt{\bar{\alpha}_t}\, \mathbf{x}_0 + \sqrt{1 - \bar{\alpha}_t}\, \boldsymbol{\epsilon}, \quad \boldsymbol{\epsilon} \sim \mathcal{N}(\mathbf{0}, \mathbf{I})
+$$
+
+On peut donc exprimer $\mathbf{x}_0$ en fonction de $\mathbf{x}_t$ et du bruit $\boldsymbol{\epsilon}$ :
+
+$$
+\mathbf{x}_0 = \frac{\mathbf{x}_t - \sqrt{1 - \bar{\alpha}_t}\, \boldsymbol{\epsilon}}{\sqrt{\bar{\alpha}_t}}
+$$
+
+On substitue cette expression dans la formule de $\tilde{\boldsymbol{\mu}}_t$. Après simplification des termes (le $\sqrt{\bar{\alpha}_t}$ au dénominateur de $\mathbf{x}_0$ se combine avec les coefficients) :
+
+$$
+\tilde{\boldsymbol{\mu}}_t = \frac{1}{\sqrt{\alpha_t}} \left( \mathbf{x}_t - \frac{1 - \alpha_t}{\sqrt{1 - \bar{\alpha}_t}}\, \boldsymbol{\epsilon} \right)
+$$
+
+On paramètre alors $\boldsymbol{\mu}_\theta$ de la même façon, en remplaçant le vrai bruit $\boldsymbol{\epsilon}$ par un bruit prédit $\boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t)$ :
+
+$$
+\boldsymbol{\mu}_\theta(\mathbf{x}_t, t) = \frac{1}{\sqrt{\alpha_t}} \left( \mathbf{x}_t - \frac{1 - \alpha_t}{\sqrt{1 - \bar{\alpha}_t}}\, \boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t) \right)
+$$
+
+La différence des moyennes au carré devient alors la différence des bruits au carré (avec un facteur de mise à l'échelle) :
+
+$$
+\left\| \tilde{\boldsymbol{\mu}}_t - \boldsymbol{\mu}_\theta \right\|^2 = \frac{(1-\alpha_t)^2}{\alpha_t (1-\bar{\alpha}_t)} \left\| \boldsymbol{\epsilon} - \boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t) \right\|^2
+$$
+
+**Objectif final simplifié (pratique) :** les auteurs montrent empiriquement que l'on peut ignorer le facteur de pondération devant la norme, ce qui donne la perte finale :
+
+$$
+\boxed{\mathcal{L}_{\text{simple}} = \mathbb{E}_{t,\, \mathbf{x}_0,\, \boldsymbol{\epsilon}} \!\left[ \left\| \boldsymbol{\epsilon} - \boldsymbol{\epsilon}_\theta\!\left(\sqrt{\bar{\alpha}_t}\, \mathbf{x}_0 + \sqrt{1-\bar{\alpha}_t}\, \boldsymbol{\epsilon},\; t\right) \right\|^2 \right]}
+$$
+
+Le réseau de neurones reçoit une image bruitée $\mathbf{x}_t$ et le pas de temps $t$, et apprend à **prédire le bruit** $\boldsymbol{\epsilon}$ qui a été ajouté.
+
+> 🖼️ *[ILLUSTRATION : diagramme du réseau — entrée : image bruitée + timestep t, sortie : bruit prédit $\hat{\boldsymbol{\epsilon}}$]*
+
+---
+
+# Entraînement et génération : le bilan complet
+
+## Algorithme d'entraînement
+
+À chaque étape d'entraînement :
+
+1. Tirer une image $\mathbf{x}_0$ du dataset.
+2. Tirer un pas de temps $t \sim \mathcal{U}(1, T)$ uniformément.
+3. Tirer un bruit $\boldsymbol{\epsilon} \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$.
+4. Construire l'image bruitée **en un seul calcul** : $\mathbf{x}_t = \sqrt{\bar{\alpha}_t}\, \mathbf{x}_0 + \sqrt{1-\bar{\alpha}_t}\, \boldsymbol{\epsilon}$.
+5. Passer $\mathbf{x}_t$ et $t$ au réseau, obtenir $\boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t)$.
+6. Calculer la perte $\|\boldsymbol{\epsilon} - \boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t)\|^2$ et rétropropager.
+
+En entraînant sur un grand nombre de pas, on couvre tous les niveaux de bruit $t \in \{1, \ldots, T\}$.
+
+## Algorithme de génération (sampling)
+
+Pour générer une image :
+
+1. Partir du bruit pur : $\mathbf{x}_T \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$.
+2. Pour $t = T, T-1, \ldots, 1$ :
+   - Prédire le bruit : $\boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t)$.
+   - Calculer la moyenne du pas de denoising :
+$$
+\boldsymbol{\mu}_\theta(\mathbf{x}_t, t) = \frac{1}{\sqrt{\alpha_t}} \left( \mathbf{x}_t - \frac{1 - \alpha_t}{\sqrt{1 - \bar{\alpha}_t}}\, \boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t) \right)
+$$
+   - Si $t > 1$ : tirer $\mathbf{z} \sim \mathcal{N}(\mathbf{0}, \mathbf{I})$ et poser $\mathbf{x}_{t-1} = \boldsymbol{\mu}_\theta + \sqrt{\tilde{\beta}_t}\,\mathbf{z}$.
+   - Si $t = 1$ : poser directement $\mathbf{x}_0 = \boldsymbol{\mu}_\theta$ (on retourne la moyenne, sans ajouter de bruit).
+3. Retourner $\mathbf{x}_0$.
+
+> ⚠️ *On n'ajoute pas de bruit à l'étape $t=1$ car on est à la toute fin du débruitage : on veut l'image la plus nette possible, pas une version bruitée de celle-ci.*
+
+> 🖼️ *[ILLUSTRATION : la boucle de génération pas à pas, avec des exemples d'images qui se clarifient progressivement]*
+
+---
+
+# Récapitulatif : de l'intuition à la formule
+
+Partons de zéro et retraçons le chemin parcouru :
+
+| Étape | Ce qu'on a fait | Ce que ça donne |
+|---|---|---|
+| Forward process | Chaîne de Markov gaussienne sur $T$ pas | $q(\mathbf{x}_t \mid \mathbf{x}_0) = \mathcal{N}(\sqrt{\bar{\alpha}_t}\,\mathbf{x}_0,\, (1-\bar{\alpha}_t)\mathbf{I})$ |
+| Reverse process | Approximation par réseau $p_\theta$ | $p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t) = \mathcal{N}(\boldsymbol{\mu}_\theta, \tilde{\beta}_t \mathbf{I})$ |
+| ELBO | Borne variationnelle inférieure | Somme de KL divergences entre forward et reverse |
+| Posterior tractable | $q(\mathbf{x}_{t-1} \mid \mathbf{x}_t, \mathbf{x}_0)$ est gaussienne | Moyenne et variance analytiques |
+| Objectif final | Reparamétrisation bruit | $\mathcal{L} = \mathbb{E}\left[\|\boldsymbol{\epsilon} - \boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t)\|^2\right]$ |
+
+La beauté de DDPM est que malgré la complexité mathématique du chemin, l'objectif final est d'une **simplicité désarmante** : un réseau U-Net qui prédit le bruit dans une image, entraîné avec une simple MSE loss. [web:18][web:21]
+
+> 💡 *Dans le prochain post, on rentrera dans l'architecture concrète du réseau (U-Net avec attention) et l'implémentation en PyTorch.*

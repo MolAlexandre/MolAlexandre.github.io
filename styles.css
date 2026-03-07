@@ -1,0 +1,22 @@
+/* css styles */
+details.demo {
+  background-color: #eef4fb;
+  border-left: 4px solid #3b82f6;
+  border-radius: 6px;
+  padding: 1rem 1.2rem;
+  margin: 1rem 0;
+}
+
+details.demo summary {
+  font-weight: 600;
+  cursor: pointer;
+  color: #1e40af;
+}
+
+details.demo > div {
+  margin-top: 0.8rem;
+}
+
+.indent {
+  margin-left: 8rem;
+}
